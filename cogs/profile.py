@@ -34,7 +34,10 @@ class ProfileCog(commands.Cog):
         info = await data_cache.get_member(str(target.id))
         if info is None:
             await interaction.followup.send(
-                f"No profile found for {target.mention}. They may not be registered yet.",
+                embed=_error_embed(
+                    "Profile Not Found",
+                    f"No profile found for {target.mention}. They may not be registered yet.",
+                ),
                 ephemeral=True,
             )
             return
@@ -42,9 +45,12 @@ class ProfileCog(commands.Cog):
         rank = data_cache.get_rank(info.division, info.rank_abbreviation)
         if rank is None:
             await interaction.followup.send(
-                f"Found a profile for {target.mention}, but their rank "
-                f"'{info.rank_abbreviation}' in division '{info.division}' "
-                f"could not be matched to the Ranks sheet. Contact command.",
+                embed=_error_embed(
+                    "Rank Mismatch",
+                    f"Found a profile for {target.mention}, but their rank "
+                    f"**{info.rank_abbreviation}** in **{info.division}** "
+                    f"could not be matched to the Ranks sheet. Contact command.",
+                ),
                 ephemeral=True,
             )
             return
@@ -53,38 +59,52 @@ class ProfileCog(commands.Cog):
         color = _parse_color(rank.color_hex)
 
         embed = discord.Embed(
-            title=f"{info.rank_abbreviation} {info.display_name}",
+            title=f"🎖️ [{info.division}] {info.rank_abbreviation} {info.display_name}",
+            description=f"**{rank.full_name}** • {division_full}",
             color=color,
         )
         embed.set_thumbnail(url=target.display_avatar.url)
-        embed.add_field(name="Division", value=info.division, inline=True)
-        embed.add_field(name="Rank", value=rank.full_name, inline=True)
-        embed.add_field(name="Paygrade", value=rank.paygrade, inline=True)
-        embed.add_field(
-            name="Last Promotion Date",
-            value=info.last_promotion_date or "—",
-            inline=True,
+        embed.set_author(
+            name=str(target),
+            icon_url=target.display_avatar.url,
         )
+
+        embed.add_field(name="🪖 Division", value=info.division, inline=True)
+        embed.add_field(name="⭐ Paygrade", value=rank.paygrade, inline=True)
+        embed.add_field(name="\u200b", value="\u200b", inline=True)  # spacer for clean 3-column grid
+
         embed.add_field(
-            name="Join Date",
+            name="📅 Join Date",
             value=info.join_date or "—",
             inline=True,
         )
-
-        # Staff-only notes field: only shown to Officer/Command roles
-        is_staff = any(
-            r.id in (interaction.guild.get_role(0) or discord.Object(id=0)).id
-            for r in []
+        embed.add_field(
+            name="📈 Last Promotion",
+            value=info.last_promotion_date or "—",
+            inline=True,
         )
-        # Simplified staff check below replaces the placeholder above.
+        embed.add_field(name="\u200b", value="\u200b", inline=True)  # spacer
+
         is_staff = _is_staff(interaction)
-
         if is_staff and info.notes:
-            embed.add_field(name="Staff Notes", value=info.notes, inline=False)
+            embed.add_field(name="📝 Staff Notes", value=info.notes, inline=False)
 
-        embed.set_footer(text=division_full)
+        embed.set_footer(
+            text=f"{division_full} • Requested by {interaction.user.display_name}",
+            icon_url=interaction.guild.icon.url if interaction.guild.icon else None,
+        )
+        embed.timestamp = discord.utils.utcnow()
 
         await interaction.followup.send(embed=embed)
+
+
+def _error_embed(title: str, description: str) -> discord.Embed:
+    embed = discord.Embed(
+        title=f"⚠️ {title}",
+        description=description,
+        color=discord.Color.red(),
+    )
+    return embed
 
 
 def _is_staff(interaction: discord.Interaction) -> bool:

@@ -43,6 +43,12 @@ logger = logging.getLogger("milsim-bot.promotions")
 REMINDER_INTERVAL_DAYS = 7
 SESSION_TIMEOUT_SECONDS = 300  # 5 minutes
 
+# Loading / status emojis
+EMOJI_LOADING = "<a:loadgrey:1537053143332814949>"
+EMOJI_SUCCESS = "<:acceptround:1537053141428600957>"
+EMOJI_FAIL = "<:unabletoload:1537053139935436871>"
+EMOJI_DENY = "<:cancelround:1537053155953606666>"
+
 DIVISION_FULL_NAMES = {
     "RMC": "Royal Marines Commandos",
     "QRH": "Queens Royal Hussars",
@@ -285,12 +291,14 @@ class EditProposalModal(discord.ui.Modal, title="Edit Recommendation"):
         self.notes.default = proposal.notes
 
     async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)  # shows "Bot is thinking..."
+
         member_info = await data_cache.get_member(self.proposal.target_user_id)
         division = member_info.division if member_info else None
         new_rank = data_cache.get_rank(division, self.proposed_rank_abbrev.value.strip())
         if new_rank is None:
-            await interaction.response.send_message(
-                f"Rank abbreviation `{self.proposed_rank_abbrev.value}` not found for division "
+            await interaction.followup.send(
+                f"{EMOJI_FAIL} Rank abbreviation `{self.proposed_rank_abbrev.value}` not found for division "
                 f"`{division}`. Edit cancelled.",
                 ephemeral=True,
             )
@@ -308,8 +316,8 @@ class EditProposalModal(discord.ui.Modal, title="Edit Recommendation"):
             f"was edited by Command. New proposed rank: **{new_rank.full_name}**.",
         )
 
-        await interaction.response.send_message(
-            f"Proposal `#{self.proposal.proposal_id}` updated.", ephemeral=True
+        await interaction.followup.send(
+            f"{EMOJI_SUCCESS} Proposal `#{self.proposal.proposal_id}` updated.", ephemeral=True
         )
 
 
@@ -503,52 +511,62 @@ class CreateProposalWidgetView(discord.ui.View):
         return button
 
     async def finalize_submission(self, interaction: discord.Interaction, session: ProposalSession):
-        # Re-check for race conditions right before assigning an ID.
-        existing = await proposals_repo.get_pending_for_target(session.target_user_id)
-        if existing is not None:
-            await interaction.followup.send(
-                f"Someone else just submitted a proposal for this member "
-                f"(`#{existing.proposal_id}`). Your submission was cancelled.",
-                ephemeral=True,
-            )
-            return
-
-        proposal_id = await get_next_proposal_id()
-        proposal = Proposal(
-            proposal_id=proposal_id,
-            target_user_id=session.target_user_id,
-            submitter_user_ids=[str(session.officer_id)],
-            current_rank=session.current_rank_abbrev,
-            proposed_rank=session.proposed_rank_abbrev,
-            submission_date=_now_str(),
-            approval_message_id="",
-            last_reminder_date="",
-            notes=session.notes,
-        )
-        row_number = await proposals_repo.create(proposal)
-
-        cog: PromotionsCog = interaction.client.get_cog("PromotionsCog")
-        review_message = await cog.post_review_message(interaction.guild, proposal)
-
-        proposal.approval_message_id = str(review_message.id)
-        await sheets_service.update_row(config.TAB_PROPOSALS, row_number, proposal.to_row_dict())
-
+        # Immediately swap the ephemeral widget to a loading state — the modal's
+        # `defer()` already ack'd the interaction, but the *message* still shows
+        # the old summary embed + buttons until we edit it.
         try:
             await interaction.edit_original_response(
-                content=(
-                    f"✅ Your recommendation `#{proposal.proposal_id}` has been submitted "
-                    f"and is now pending review by Command."
-                ),
+                content=f"{EMOJI_LOADING} Submitting your recommendation, please wait...",
                 embed=None,
                 view=None,
             )
         except discord.NotFound:
-            # Original ephemeral message/interaction token expired; fall back to followup.
-            await interaction.followup.send(
-                f"✅ Your recommendation `#{proposal.proposal_id}` has been submitted "
-                f"and is now pending review by Command.",
-                ephemeral=True,
+            pass
+
+        # Re-check for race conditions right before assigning an ID.
+        existing = await proposals_repo.get_pending_for_target(session.target_user_id)
+        if existing is not None:
+            await self._resolve_final_message(
+                interaction,
+                f"{EMOJI_FAIL} Someone else just submitted a proposal for this member "
+                f"(`#{existing.proposal_id}`). Your submission was cancelled.",
             )
+            return
+
+        try:
+            proposal_id = await get_next_proposal_id()
+            proposal = Proposal(
+                proposal_id=proposal_id,
+                target_user_id=session.target_user_id,
+                submitter_user_ids=[str(session.officer_id)],
+                current_rank=session.current_rank_abbrev,
+                proposed_rank=session.proposed_rank_abbrev,
+                submission_date=_now_str(),
+                approval_message_id="",
+                last_reminder_date="",
+                notes=session.notes,
+            )
+            row_number = await proposals_repo.create(proposal)
+
+            cog: PromotionsCog = interaction.client.get_cog("PromotionsCog")
+            review_message = await cog.post_review_message(interaction.guild, proposal)
+
+            proposal.approval_message_id = str(review_message.id)
+            await sheets_service.update_row(config.TAB_PROPOSALS, row_number, proposal.to_row_dict())
+        except Exception:
+            logger.exception("Failed to finalize proposal submission for officer %s", session.officer_id)
+            await self._resolve_final_message(
+                interaction,
+                f"{EMOJI_FAIL} Something went wrong while submitting your recommendation. "
+                f"Please try again or contact command staff.",
+            )
+            return
+
+        await self._resolve_final_message(
+            interaction,
+            f"{EMOJI_SUCCESS} Your recommendation `#{proposal.proposal_id}` has been submitted "
+            f"and is now pending review by Command.",
+        )
 
         try:
             officer = interaction.user
@@ -562,6 +580,13 @@ class CreateProposalWidgetView(discord.ui.View):
 
         active_sessions.pop(session.officer_id, None)
 
+    async def _resolve_final_message(self, interaction: discord.Interaction, content: str):
+        """Edit the original ephemeral message; fall back to a followup if the token's dead."""
+        try:
+            await interaction.edit_original_response(content=content, embed=None, view=None)
+        except discord.NotFound:
+            await interaction.followup.send(content, ephemeral=True)
+    
     async def on_timeout(self):
         active_sessions.pop(self.session.officer_id, None)
 
@@ -662,20 +687,34 @@ class ReviewActionsView(discord.ui.View):
             await interaction.response.send_message("Proposal not found (already resolved?).", ephemeral=True)
             return
         logger.info(f"[_accept] Found proposal: {proposal.to_row_dict()}")
+
         await interaction.response.defer()
+        # Show loading state on the actual review message right away.
+        try:
+            await interaction.message.edit(
+                content=f"{EMOJI_LOADING} Processing acceptance...", view=None
+            )
+        except discord.HTTPException:
+            pass
+
         await cog.accept_proposal(interaction.guild, proposal, interaction.message, interaction.user)
 
 
     async def _deny(self, interaction: discord.Interaction):
-        logger.info(f"[_deny] Looking up proposal_id={self.proposal_id!r}")
         cog: PromotionsCog = interaction.client.get_cog("PromotionsCog")
         proposal = await proposals_repo.get_by_id(self.proposal_id)
         if proposal is None:
-            logger.warning(f"[_deny] Proposal not found for proposal_id={self.proposal_id!r}")
             await interaction.response.send_message("Proposal not found (already resolved?).", ephemeral=True)
             return
-        logger.info(f"[_deny] Found proposal: {proposal.to_row_dict()}")
+
         await interaction.response.defer()
+        try:
+            await interaction.message.edit(
+                content=f"{EMOJI_LOADING} Processing denial...", view=None
+            )
+        except discord.HTTPException:
+            pass
+
         await cog.deny_proposal(interaction.guild, proposal, interaction.message, interaction.user)
 
     async def _edit(self, interaction: discord.Interaction):
